@@ -10,7 +10,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg libsndfile1 git \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir \
+RUN pip install --no-cache-dir uv && \
+    uv pip install --system --no-cache \
     torchaudio==2.5.1 \
     runpod \
     f5-tts \

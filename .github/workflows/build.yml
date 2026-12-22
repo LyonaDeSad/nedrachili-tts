@@ -5,6 +5,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: build-nedrachili-tts
+  cancel-in-progress: true
+
 permissions:
   contents: read
   packages: write
