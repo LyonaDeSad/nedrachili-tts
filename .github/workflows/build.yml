@@ -14,7 +14,7 @@ permissions:
   packages: write
 
 jobs:
-  build:
+  build-fish:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,9 +26,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push
+      - name: Build and push Fish Speech 1.5
         uses: docker/build-push-action@v6
         with:
           context: .
+          file: Dockerfile.fish
           push: true
-          tags: ghcr.io/lyonadesad/nedrachili-tts:latest
+          tags: ghcr.io/lyonadesad/nedrachili-tts:fish
