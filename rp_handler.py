@@ -3,9 +3,9 @@
 Input JSON:
   {
     "input": {
-      "voice": "domain",        # domain | kira | nova (built-in refs)
+      "voice": "domain",        # domain | kira | nova | rick | kubik | sidorovich
       "text": "Привет!",
-      "speed": 1.06,
+      "speed": 0.94,
       "ref_audio_b64": "...",   # optional custom reference audio (mp3/wav)
       "ref_text": "..."         # optional transcript for custom ref_audio_b64
     }
@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 import time
 
+import numpy as np
 import runpod
 import soundfile as sf
 from huggingface_hub import hf_hub_download
@@ -49,6 +50,46 @@ _UNITS = [
 _TENS = ["", "", "двадцать", "тридцать", "сорок", "пятьдесят", "шестьдесят", "семьдесят", "восемьдесят", "девяносто"]
 _HUND = ["", "сто", "двести", "триста", "четыреста", "пятьсот", "шестьсот", "семьсот", "восемьсот", "девятьсот"]
 
+# Custom stress overrides for service terms and Russian slang/profanity
+# (F5-TTS_RUSSIAN uses '+' right before the stressed vowel)
+CUSTOM_STRESS = {
+    "недрачили": "недрач+или",
+    "випиэн": "випи+эн",
+    "влесс": "вл+есс",
+    "хистерия": "хист+ерия",
+    "перчик": "п+ерчик",
+    "перчика": "п+ерчика",
+    "перчике": "п+ерчике",
+    "баклажан": "баклаж+ан",
+    "баклажана": "баклаж+ана",
+    "баклажане": "баклаж+ане",
+    "клубника": "клубн+ика",
+    "клубнику": "клубн+ику",
+    "клубники": "клубн+ики",
+    "банан": "бан+ан",
+    "банана": "бан+ана",
+    "банане": "бан+ане",
+    "вайфай": "вайф+ай",
+    "гигабайт": "гигаб+айт",
+    "гигов": "г+игов",
+    "нахуй": "н+ахуй",
+    "похуй": "п+охуй",
+    "хули": "х+ули",
+    "пиздец": "пизд+ец",
+    "ебать": "еб+ать",
+    "охуенно": "оху+енно",
+    "заебись": "заеб+ись",
+    "заебал": "заеб+ал",
+    "заебала": "заеб+ала",
+    "долбоёб": "долбо+ёб",
+    "долбоеб": "долбо+ёб",
+    "хуйня": "хуйн+я",
+    "хуйню": "хуйн+ю",
+    "мудила": "муд+ила",
+    "братан": "брат+ан",
+    "кореш": "к+ореш",
+}
+
 
 def _num_ru(n: int) -> str:
     if n < 20:
@@ -63,9 +104,29 @@ def _num_ru(n: int) -> str:
 
 def _normalize_ru(text: str) -> str:
     t = text.strip()
+    t = t.replace("—", "... ").replace("–", "... ")
     t = re.sub(r"\d+", lambda m: " " + _num_ru(int(m.group(0))) + " ", t)
     t = re.sub(r"\s+", " ", t).strip()
-    return t or "Привет!"
+    if not t:
+        return "Привет..."
+    # Ensure a clean sentence-ending punctuation so F5-TTS doesn't clip the last syllable
+    if t[-1] not in ".!?…":
+        t += "."
+    return t
+
+
+def _apply_custom_stress(accented_text: str) -> str:
+    def _repl(m: re.Match) -> str:
+        word = m.group(0)
+        bare = word.replace("+", "").lower()
+        if bare in CUSTOM_STRESS:
+            rep = CUSTOM_STRESS[bare]
+            if word[0].isupper():
+                rep = rep[0].upper() + rep[1:]
+            return rep
+        return word
+
+    return re.sub(r"[А-Яа-яЁё+]+", _repl, accented_text)
 
 
 print("[boot] Loading F5-TTS_RUSSIAN + RUAccent...", flush=True)
@@ -102,7 +163,7 @@ if (REFS_DIR / "refs.json").exists():
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            REFS[name] = (wav_p, accentizer.process_all(ref_text))
+            REFS[name] = (wav_p, _apply_custom_stress(accentizer.process_all(ref_text)))
 
 print(f"[boot] Ready in {time.time() - t_boot:.1f}s, voices={list(REFS.keys())}", flush=True)
 
@@ -125,7 +186,7 @@ def handler(job: dict) -> dict:
         return {"ok": False, "error": "empty text"}
 
     voice = str(inp.get("voice") or "domain").strip().lower()
-    speed = max(0.75, min(1.35, float(inp.get("speed") or (1.06 if voice == "domain" else 1.0))))
+    speed = max(0.75, min(1.25, float(inp.get("speed") or 0.94)))
 
     if inp.get("ref_audio_b64") and inp.get("ref_text"):
         raw = base64.b64decode(inp["ref_audio_b64"])
@@ -144,14 +205,14 @@ def handler(job: dict) -> dict:
                 )
             finally:
                 os.unlink(src)
-        ref_text = accentizer.process_all(str(inp["ref_text"]).strip())
+        ref_text = _apply_custom_stress(accentizer.process_all(str(inp["ref_text"]).strip()))
         voice = "custom"
     else:
         if voice not in REFS:
             voice = "domain"
         ref_wav, ref_text = REFS[voice]
 
-    gen_text = accentizer.process_all(_normalize_ru(text))
+    gen_text = _apply_custom_stress(accentizer.process_all(_normalize_ru(text))) + " ... "
 
     t0 = time.time()
     wav, sr, _ = tts.infer(
@@ -159,10 +220,16 @@ def handler(job: dict) -> dict:
         ref_text=ref_text,
         gen_text=gen_text,
         speed=speed,
-        nfe_step=24,
+        nfe_step=28,
         cfg_strength=2.0,
+        cross_fade_duration=0.18,
+        remove_silence=False,
     )
     ms = int((time.time() - t0) * 1000)
+
+    # Pad 0.25s clean silence at the end so MP3 encoder never clips the final syllable
+    pad = np.zeros(int(sr * 0.25), dtype=wav.dtype)
+    wav = np.concatenate([wav, pad])
 
     buf = io.BytesIO()
     sf.write(buf, wav, sr, format="WAV", subtype="PCM_16")
