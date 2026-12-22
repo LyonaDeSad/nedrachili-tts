@@ -32,4 +32,4 @@ jobs:
           context: .
           file: Dockerfile.fish
           push: true
-          tags: ghcr.io/lyonadesad/nedrachili-tts:fish
+          tags: ghcr.io/lyonadesad/nedrachili-tts:fish-v2
