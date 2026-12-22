@@ -1,27 +1,44 @@
 """RunPod Serverless worker wrapping Fish Speech 1.5 (tools/api_server.py).
 
 Supports:
-  - Built-in voices baked into /opt/fish-speech/refs/ (cartman, kubik, rick, domain, kira, nova)
-  - On-the-fly custom reference cloning via ref_audio_b64 + ref_text
-  - Fast mp3 output with Fish Speech's native memory cache
+  - Built-in voices in /opt/fish-speech/references/<voice>/ (cartman, kubik, rick, domain, kira, nova)
+    using Fish Speech's native per-ID memory cache (reference_id)
+  - On-the-fly custom reference cloning via ref_audio_b64 + ref_text (use_memory_cache=off)
 """
 from __future__ import annotations
 
 import base64
 import json
 import pathlib
+import shutil
 import subprocess
 import time
 import urllib.request
 
 import runpod
 
-REFS_DIR = pathlib.Path("/opt/fish-speech/refs")
+REFS_SRC = pathlib.Path("/opt/fish-speech/refs")
+REFS_DST = pathlib.Path("/opt/fish-speech/references")
 API_URL = "http://127.0.0.1:8080/v1/tts"
 HEALTH_URL = "http://127.0.0.1:8080/v1/health"
 
-print("[boot] Starting Fish Speech 1.5 API server...", flush=True)
+print("[boot] Preparing Fish Speech reference folders...", flush=True)
 t_boot = time.time()
+
+VOICES: set[str] = set()
+if (REFS_SRC / "refs.json").exists():
+    meta = json.loads((REFS_SRC / "refs.json").read_text(encoding="utf-8"))
+    for name, ref_text in meta.items():
+        mp3_p = REFS_SRC / f"{name}.mp3"
+        if mp3_p.exists():
+            vdir = REFS_DST / name
+            vdir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(mp3_p, vdir / "ref.mp3")
+            (vdir / "ref.lab").write_text(ref_text.strip(), encoding="utf-8")
+            VOICES.add(name)
+
+print(f"[boot] Prepared {len(VOICES)} voice folders: {sorted(VOICES)}", flush=True)
+print("[boot] Starting Fish Speech 1.5 API server...", flush=True)
 
 server_proc = subprocess.Popen(
     [
@@ -38,7 +55,6 @@ server_proc = subprocess.Popen(
     cwd="/opt/fish-speech",
 )
 
-# Wait until internal Fish Speech server is ready
 ready = False
 for _ in range(180):
     if server_proc.poll() is not None:
@@ -54,16 +70,7 @@ for _ in range(180):
 if not ready:
     raise RuntimeError("Fish Speech server did not become healthy in time")
 
-# Preload built-in references as base64 strings
-REFS: dict[str, tuple[str, str]] = {}
-if (REFS_DIR / "refs.json").exists():
-    meta = json.loads((REFS_DIR / "refs.json").read_text(encoding="utf-8"))
-    for name, ref_text in meta.items():
-        mp3_p = REFS_DIR / f"{name}.mp3"
-        if mp3_p.exists():
-            REFS[name] = (base64.b64encode(mp3_p.read_bytes()).decode("ascii"), ref_text)
-
-print(f"[boot] Fish Speech 1.5 ready in {time.time() - t_boot:.1f}s, voices={list(REFS.keys())}", flush=True)
+print(f"[boot] Fish Speech 1.5 ready in {time.time() - t_boot:.1f}s", flush=True)
 
 
 def handler(job: dict) -> dict:
@@ -73,29 +80,29 @@ def handler(job: dict) -> dict:
         return {"ok": False, "error": "empty text"}
 
     voice = str(inp.get("voice") or "cartman").strip().lower()
-    references = []
 
-    if inp.get("ref_audio_b64") and inp.get("ref_text"):
-        references.append({
-            "audio": str(inp["ref_audio_b64"]),
-            "text": str(inp["ref_text"]).strip(),
-        })
-        voice = "custom"
-    elif voice in REFS:
-        audio_b64, ref_text = REFS[voice]
-        references.append({"audio": audio_b64, "text": ref_text})
-
-    payload = {
+    payload: dict = {
         "text": text,
         "chunk_length": 200,
         "format": "mp3",
-        "references": references,
-        "use_memory_cache": "on",
         "normalize": True,
         "temperature": float(inp.get("temperature") or 0.7),
         "top_p": float(inp.get("top_p") or 0.7),
         "repetition_penalty": float(inp.get("repetition_penalty") or 1.2),
     }
+
+    if inp.get("ref_audio_b64") and inp.get("ref_text"):
+        payload["references"] = [{
+            "audio": str(inp["ref_audio_b64"]),
+            "text": str(inp["ref_text"]).strip(),
+        }]
+        payload["use_memory_cache"] = "off"
+        voice = "custom"
+    elif voice in VOICES:
+        payload["reference_id"] = voice
+        payload["use_memory_cache"] = "on"
+    else:
+        payload["use_memory_cache"] = "off"
 
     t0 = time.time()
     req = urllib.request.Request(
